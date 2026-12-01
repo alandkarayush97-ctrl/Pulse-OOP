@@ -1,99 +1,348 @@
 #pragma once
+#include <algorithm>
+#include <map>
 #include <vector>
 #include "BaseRepository.hpp"
 #include "../models/Tweet.hpp"
 
 class TweetRepository final : public BaseRepository {
-  static constexpr const char* SELECT =
-      "SELECT t.id, t.author_id, t.content, t.vibe, t.energy, t.publish_at, t.reply_to, t.created_at, "
-      "CASE WHEN t.image_url IS NULL THEN NULL ELSE substr(t.image_url, 1, 40) END AS image_url, length(t.image_url) AS image_len, "
-      "u.name AS author_name, u.handle AS author_handle FROM tweets t JOIN users u ON u.id = t.author_id ";
+  Tweet hydrate(const Json& doc, long long viewer) {
+    long long id = doc.value("id", 0LL);
 
-  Tweet hydrate(const Json& row, long long viewer) {
-    long long id = row["id"];
-    auto my = db_.one("SELECT emoji FROM reactions WHERE user_id = ? AND tweet_id = ?", {viewer, id});
-    return Tweet(row,
-      db_.scalar("SELECT COUNT(*) FROM likes WHERE tweet_id = ?", {id}),
-      db_.scalar("SELECT COUNT(*) FROM retweets WHERE tweet_id = ?", {id}),
-      db_.scalar("SELECT COUNT(*) FROM tweets WHERE reply_to = ?", {id}),
-      db_.one("SELECT 1 FROM likes WHERE user_id = ? AND tweet_id = ?", {viewer, id}).has_value(),
-      Json(getReactionSummary(id)), my ? (*my)["emoji"] : Json(nullptr), Json(getCoAuthors(id)));
+    // Likes
+    const auto& likesArr = (doc.contains("likes") && doc["likes"].is_array()) ? doc["likes"] : Json::array();
+    long long likesCount = static_cast<long long>(likesArr.size());
+    bool likedByMe = false;
+    for (const auto& u : likesArr) {
+      if (u.is_number_integer() && u.get<long long>() == viewer) {
+        likedByMe = true;
+        break;
+      }
+    }
+
+    // Retweets
+    const auto& retweetsArr = (doc.contains("retweets") && doc["retweets"].is_array()) ? doc["retweets"] : Json::array();
+    long long retweetsCount = static_cast<long long>(retweetsArr.size());
+
+    // Replies count: count in tweets collection where reply_to == id
+    long long repliesCount = collection_.count([id](const Json& t) {
+      return t.contains("reply_to") && t["reply_to"].is_number_integer() && t["reply_to"].get<long long>() == id;
+    });
+
+    // Reactions
+    const auto& reactionsArr = (doc.contains("reactions") && doc["reactions"].is_array()) ? doc["reactions"] : Json::array();
+    std::map<std::string, long long> counts;
+    Json myReaction = nullptr;
+    for (const auto& r : reactionsArr) {
+      if (r.contains("emoji") && r["emoji"].is_string()) {
+        std::string emoji = r["emoji"].get<std::string>();
+        counts[emoji]++;
+        if (r.contains("user_id") && r["user_id"].is_number_integer() && r["user_id"].get<long long>() == viewer) {
+          myReaction = emoji;
+        }
+      }
+    }
+    Json reactionSummary = Json::array();
+    for (const auto& [emoji, c] : counts) {
+      reactionSummary.push_back({{"emoji", emoji}, {"count", c}});
+    }
+
+    // Co-authors
+    Json coAuthors = (doc.contains("co_authors") && doc["co_authors"].is_array()) ? doc["co_authors"] : Json::array();
+
+    // Row representation for Tweet constructor
+    Json row = doc;
+    if (doc.contains("image_url") && doc["image_url"].is_string()) {
+      std::string img = doc["image_url"].get<std::string>();
+      row["image_len"] = static_cast<long long>(img.size());
+      row["image_url"] = img.substr(0, std::min<size_t>(40, img.size()));
+    } else {
+      row["image_url"] = nullptr;
+      row["image_len"] = 0;
+    }
+
+    return Tweet(row, likesCount, retweetsCount, repliesCount, likedByMe, reactionSummary, myReaction, coAuthors);
   }
+
   std::vector<Tweet> visible(const std::vector<Json>& rows, long long viewer) {
     std::vector<Tweet> out;
-    for (const auto& r : rows) { Tweet t = hydrate(r, viewer); if (t.isVisibleTo(viewer)) out.push_back(std::move(t)); }
+    for (const auto& r : rows) {
+      Tweet t = hydrate(r, viewer);
+      if (t.isVisibleTo(viewer)) out.push_back(std::move(t));
+    }
     return out;
   }
+
  public:
-  explicit TweetRepository(Database& db) : BaseRepository(db, "tweets") {}
+  explicit TweetRepository(NoSqlDatabase& db) : BaseRepository(db, "tweets") {}
   std::string entityName() const override { return "Tweet"; }
 
   std::vector<Json> getCoAuthors(long long id) {
-    return db_.query("SELECT u.id, u.name, u.handle, tc.status FROM tweet_coauthors tc JOIN users u ON u.id = tc.user_id WHERE tc.tweet_id = ?", {id});
+    auto doc = findById(id);
+    if (!doc || !(*doc).contains("co_authors") || !(*doc)["co_authors"].is_array()) return {};
+    return (*doc)["co_authors"].get<std::vector<Json>>();
   }
+
   std::vector<Json> getReactionSummary(long long id) {
-    return db_.query("SELECT emoji, COUNT(*) count FROM reactions WHERE tweet_id = ? GROUP BY emoji", {id});
+    auto doc = findById(id);
+    if (!doc || !(*doc).contains("reactions") || !(*doc)["reactions"].is_array()) return {};
+    std::map<std::string, long long> counts;
+    for (const auto& r : (*doc)["reactions"]) {
+      if (r.contains("emoji") && r["emoji"].is_string()) {
+        counts[r["emoji"].get<std::string>()]++;
+      }
+    }
+    std::vector<Json> summary;
+    for (const auto& [emoji, c] : counts) {
+      summary.push_back({{"emoji", emoji}, {"count", c}});
+    }
+    return summary;
   }
+
   std::vector<Tweet> getFeed(long long viewer, const std::string& vibe, long long limit, long long offset) {
-    if (!vibe.empty() && vibe != "All")
-      return visible(db_.query(std::string(SELECT) + "WHERE t.reply_to IS NULL AND t.vibe = ? ORDER BY t.id DESC LIMIT ? OFFSET ?", {vibe, limit, offset}), viewer);
-    return visible(db_.query(std::string(SELECT) + "WHERE t.reply_to IS NULL ORDER BY t.id DESC LIMIT ? OFFSET ?", {limit, offset}), viewer);
+    auto docs = collection_.find(
+      [&](const Json& t) {
+        if (t.contains("reply_to") && !t["reply_to"].is_null()) return false;
+        if (!vibe.empty() && vibe != "All") {
+          return t.value("vibe", "") == vibe;
+        }
+        return true;
+      },
+      [](const Json& a, const Json& b) {
+        return a.value("id", 0LL) > b.value("id", 0LL);
+      }
+    );
+
+    std::vector<Tweet> out;
+    long long skipped = 0;
+    for (const auto& doc : docs) {
+      Tweet t = hydrate(doc, viewer);
+      if (!t.isVisibleTo(viewer)) continue;
+      if (skipped < offset) {
+        skipped++;
+        continue;
+      }
+      out.push_back(std::move(t));
+      if (static_cast<long long>(out.size()) >= limit) break;
+    }
+    return out;
   }
-  long long latestId() { return db_.scalar("SELECT COALESCE(MAX(id), 0) FROM tweets WHERE reply_to IS NULL"); }
+
+  long long latestId() {
+    long long maxId = 0;
+    auto docs = collection_.find([](const Json& t) {
+      return !t.contains("reply_to") || t["reply_to"].is_null();
+    });
+    for (const auto& d : docs) {
+      maxId = std::max(maxId, d.value("id", 0LL));
+    }
+    return maxId;
+  }
+
   std::vector<Tweet> search(const std::string& q, long long viewer) {
-    return visible(db_.query(std::string(SELECT) + "WHERE t.content LIKE ? AND t.reply_to IS NULL ORDER BY t.id DESC LIMIT 30", {"%" + q + "%"}), viewer);
+    auto docs = collection_.find(
+      [&q](const Json& t) {
+        if (t.contains("reply_to") && !t["reply_to"].is_null()) return false;
+        return nosql::icontains(t.value("content", ""), q);
+      },
+      [](const Json& a, const Json& b) {
+        return a.value("id", 0LL) > b.value("id", 0LL);
+      },
+      30
+    );
+    return visible(docs, viewer);
   }
+
   std::vector<Tweet> getReplies(long long id, long long viewer) {
-    return visible(db_.query(std::string(SELECT) + "WHERE t.reply_to = ? ORDER BY t.id ASC", {id}), viewer);
+    auto docs = collection_.find(
+      [id](const Json& t) {
+        return t.contains("reply_to") && t["reply_to"].is_number_integer() && t["reply_to"].get<long long>() == id;
+      },
+      [](const Json& a, const Json& b) {
+        return a.value("id", 0LL) < b.value("id", 0LL);
+      }
+    );
+    return visible(docs, viewer);
   }
+
   std::vector<Tweet> getByAuthor(long long author, long long viewer) {
-    return visible(db_.query(std::string(SELECT) + "WHERE t.author_id = ? AND t.reply_to IS NULL ORDER BY t.id DESC", {author}), viewer);
+    auto docs = collection_.find(
+      [author](const Json& t) {
+        if (t.contains("reply_to") && !t["reply_to"].is_null()) return false;
+        return t.value("author_id", 0LL) == author;
+      },
+      [](const Json& a, const Json& b) {
+        return a.value("id", 0LL) > b.value("id", 0LL);
+      }
+    );
+    return visible(docs, viewer);
   }
+
   std::optional<Tweet> getById(long long id, long long viewer) {
-    auto row = db_.one(std::string(SELECT) + "WHERE t.id = ?", {id});
-    if (!row) return std::nullopt;
-    return hydrate(*row, viewer);
+    auto doc = findById(id);
+    if (!doc) return std::nullopt;
+    return hydrate(*doc, viewer);
   }
+
   std::optional<Tweet> create(long long author, const std::string& content, const std::string& vibe, const std::string& energy,
                               Json publishAt, Json replyTo, long long coAuthorId, Json imageUrl) {
-    long long id = db_.exec("INSERT INTO tweets (author_id, content, vibe, energy, publish_at, image_url, reply_to) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                            {author, content, vibe, energy, publishAt, imageUrl, replyTo});
-    if (coAuthorId) db_.exec("INSERT INTO tweet_coauthors (tweet_id, user_id, status) VALUES (?, ?, 'pending')", {id, coAuthorId});
-    return getById(id, author);
-  }
-  void update(long long id, const std::string& content) { db_.exec("UPDATE tweets SET content = ? WHERE id = ?", {content, id}); }
-  void respondToCoauthor(long long tweet, long long user, bool accept) {
-    db_.exec("UPDATE tweet_coauthors SET status = ? WHERE tweet_id = ? AND user_id = ?", {accept ? "accepted" : "declined", tweet, user});
-  }
-  bool toggle(const char* table, long long user, long long tweet) {
-    std::string t = table;
-    if (db_.one("SELECT 1 FROM " + t + " WHERE user_id = ? AND tweet_id = ?", {user, tweet})) {
-      db_.exec("DELETE FROM " + t + " WHERE user_id = ? AND tweet_id = ?", {user, tweet}); return false;
-    }
-    db_.exec("INSERT INTO " + t + " (user_id, tweet_id) VALUES (?, ?)", {user, tweet}); return true;
-  }
-  bool toggleLike(long long u, long long t) { return toggle("likes", u, t); }
-  bool toggleRetweet(long long u, long long t) { return toggle("retweets", u, t); }
+    auto authorUser = db_.collection("users").findById(author);
+    std::string authorName = authorUser ? authorUser->value("name", "") : "Unknown";
+    std::string authorHandle = authorUser ? authorUser->value("handle", "") : "unknown";
 
-  // Overrides the base remove(): cascades into replies and dependent rows.
+    Json coauthors = Json::array();
+    if (coAuthorId > 0) {
+      auto coUser = db_.collection("users").findById(coAuthorId);
+      if (coUser) {
+        coauthors.push_back({
+          {"id", coAuthorId},
+          {"name", coUser->value("name", "")},
+          {"handle", coUser->value("handle", "")},
+          {"status", "pending"}
+        });
+      }
+    }
+
+    Json tweetDoc = {
+      {"author_id", author},
+      {"author_name", authorName},
+      {"author_handle", authorHandle},
+      {"content", content},
+      {"vibe", vibe},
+      {"energy", energy},
+      {"publish_at", publishAt},
+      {"reply_to", replyTo},
+      {"image_url", imageUrl},
+      {"created_at", nosql::currentTimestamp()},
+      {"likes", Json::array()},
+      {"retweets", Json::array()},
+      {"reactions", Json::array()},
+      {"co_authors", coauthors}
+    };
+
+    Json inserted = collection_.insertOne(std::move(tweetDoc));
+    return getById(inserted["id"].get<long long>(), author);
+  }
+
+  void update(long long id, const std::string& content) {
+    collection_.updateOne([id](const Json& t) { return t.value("id", 0LL) == id; },
+      [&content](Json& t) { t["content"] = content; });
+  }
+
+  void respondToCoauthor(long long tweet, long long user, bool accept) {
+    collection_.updateOne([tweet](const Json& t) { return t.value("id", 0LL) == tweet; },
+      [user, accept](Json& t) {
+        if (t.contains("co_authors") && t["co_authors"].is_array()) {
+          for (auto& c : t["co_authors"]) {
+            if (c.value("id", 0LL) == user) {
+              c["status"] = accept ? "accepted" : "declined";
+              break;
+            }
+          }
+        }
+      });
+  }
+
+  bool toggleLike(long long u, long long t) {
+    bool liked = false;
+    collection_.updateOne([t](const Json& doc) { return doc.value("id", 0LL) == t; },
+      [u, &liked](Json& doc) {
+        if (!doc.contains("likes") || !doc["likes"].is_array()) doc["likes"] = Json::array();
+        auto& arr = doc["likes"];
+        for (auto it = arr.begin(); it != arr.end(); ++it) {
+          if (it->is_number_integer() && it->get<long long>() == u) {
+            arr.erase(it);
+            liked = false;
+            return;
+          }
+        }
+        arr.push_back(u);
+        liked = true;
+      });
+    return liked;
+  }
+
+  bool toggleRetweet(long long u, long long t) {
+    bool retweeted = false;
+    collection_.updateOne([t](const Json& doc) { return doc.value("id", 0LL) == t; },
+      [u, &retweeted](Json& doc) {
+        if (!doc.contains("retweets") || !doc["retweets"].is_array()) doc["retweets"] = Json::array();
+        auto& arr = doc["retweets"];
+        for (auto it = arr.begin(); it != arr.end(); ++it) {
+          if (it->is_number_integer() && it->get<long long>() == u) {
+            arr.erase(it);
+            retweeted = false;
+            return;
+          }
+        }
+        arr.push_back(u);
+        retweeted = true;
+      });
+    return retweeted;
+  }
+
+  // Overrides the base remove(): cascades into replies and dependent notifications.
   void remove(long long id) override {
-    for (const auto& r : db_.query("SELECT id FROM tweets WHERE reply_to = ?", {id})) remove(r["id"].get<long long>());
-    for (const char* t : {"likes", "retweets", "reactions", "tweet_coauthors", "notifications"})
-      db_.exec(std::string("DELETE FROM ") + t + " WHERE tweet_id = ?", {id});
+    auto replies = collection_.find([id](const Json& t) {
+      return t.contains("reply_to") && t["reply_to"].is_number_integer() && t["reply_to"].get<long long>() == id;
+    });
+    for (const auto& r : replies) {
+      remove(r.value("id", 0LL));
+    }
+    db_.collection("notifications").deleteMany([id](const Json& n) {
+      return n.contains("tweet_id") && n["tweet_id"].is_number_integer() && n["tweet_id"].get<long long>() == id;
+    });
     BaseRepository::remove(id);
   }
+
   Json setReaction(long long user, long long tweet, const std::string& emoji) {
-    auto ex = db_.one("SELECT emoji FROM reactions WHERE user_id = ? AND tweet_id = ?", {user, tweet});
-    if (ex && (*ex)["emoji"] == emoji) { db_.exec("DELETE FROM reactions WHERE user_id = ? AND tweet_id = ?", {user, tweet}); return nullptr; }
-    db_.exec("INSERT INTO reactions (user_id, tweet_id, emoji) VALUES (?, ?, ?) ON CONFLICT(user_id, tweet_id) DO UPDATE SET emoji = excluded.emoji", {user, tweet, emoji});
-    return emoji;
+    Json res = emoji;
+    collection_.updateOne([tweet](const Json& doc) { return doc.value("id", 0LL) == tweet; },
+      [user, &emoji, &res](Json& doc) {
+        if (!doc.contains("reactions") || !doc["reactions"].is_array()) doc["reactions"] = Json::array();
+        auto& arr = doc["reactions"];
+        for (auto it = arr.begin(); it != arr.end(); ++it) {
+          if (it->value("user_id", 0LL) == user) {
+            if (it->value("emoji", "") == emoji) {
+              arr.erase(it);
+              res = nullptr;
+              return;
+            } else {
+              (*it)["emoji"] = emoji;
+              res = emoji;
+              return;
+            }
+          }
+        }
+        arr.push_back({{"user_id", user}, {"emoji", emoji}});
+        res = emoji;
+      });
+    return res;
   }
+
   std::optional<std::string> mediaOf(long long id) {
-    auto r = db_.one("SELECT image_url FROM tweets WHERE id = ?", {id});
-    if (!r || !(*r)["image_url"].is_string()) return std::nullopt;
-    return (*r)["image_url"].get<std::string>();
+    auto doc = findById(id);
+    if (!doc || !(*doc).contains("image_url") || !(*doc)["image_url"].is_string()) return std::nullopt;
+    return (*doc)["image_url"].get<std::string>();
   }
+
   std::vector<Json> trendingVibes() {
-    return db_.query("SELECT vibe, COUNT(*) count FROM tweets WHERE reply_to IS NULL GROUP BY vibe ORDER BY count DESC LIMIT 5");
+    std::map<std::string, long long> counts;
+    auto docs = collection_.find([](const Json& t) {
+      return !t.contains("reply_to") || t["reply_to"].is_null();
+    });
+    for (const auto& d : docs) {
+      std::string v = d.value("vibe", "");
+      if (!v.empty()) counts[v]++;
+    }
+    std::vector<std::pair<std::string, long long>> sorted(counts.begin(), counts.end());
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+      return a.second > b.second;
+    });
+    std::vector<Json> out;
+    for (size_t i = 0; i < std::min<size_t>(5, sorted.size()); ++i) {
+      out.push_back({{"vibe", sorted[i].first}, {"count", sorted[i].second}});
+    }
+    return out;
   }
 };

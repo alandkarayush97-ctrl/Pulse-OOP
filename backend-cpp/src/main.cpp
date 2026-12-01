@@ -37,7 +37,7 @@ int main() {
   int port = std::atoi(config("PORT", "4000").c_str());
 
   Media::base() = config("PUBLIC_URL", "http://localhost:" + std::to_string(port));
-  Database db(config("DB_PATH", "data.sqlite"));
+  Database db(config("DB_DIR", "data_nosql"));
   db.initSchema();
 
   // Infrastructure / services

@@ -12,7 +12,7 @@ const ENERGY_COLORS = {
   "Just sharing": "bg-gray-500/15 text-muted",
 };
 
-const EMOJIS = ["👍", "❤️", "😂", "😮", "🔥"];
+const EMOJIS = ["👍", "❤️", "😂", "😮", "🔥", "🎉", "😢", "👏", "💯", "🤔"];
 
 export default function TweetCard({ tweet, onChanged }) {
   const { user } = useAuthStore();

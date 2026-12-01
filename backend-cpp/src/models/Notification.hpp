@@ -15,7 +15,9 @@ class Notification {
   Json tweetId_;
   explicit Notification(const Json& r)
       : id_(r["id"]), actorId_(r["actor_id"]), type_(r["type"]), createdAt_(r.value("created_at", "")),
-        actorName_(r["actor_name"]), actorHandle_(r["actor_handle"]), read_(r["read"].get<long long>() != 0), tweetId_(r["tweet_id"]) {}
+        actorName_(r["actor_name"]), actorHandle_(r["actor_handle"]),
+        read_(r.contains("read") && (r["read"].is_boolean() ? r["read"].get<bool>() : (r["read"].is_number() ? r["read"].get<long long>() != 0 : false))),
+        tweetId_(r["tweet_id"]) {}
  public:
   virtual ~Notification() = default;
   virtual std::string getMessage() const = 0;  // overridden by each subclass -> polymorphism
